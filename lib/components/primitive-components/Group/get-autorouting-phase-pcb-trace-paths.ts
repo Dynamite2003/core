@@ -7,6 +7,7 @@ import type {
   SimplifiedPcbTrace,
   SingleLayerConnectionPoint,
 } from "lib/utils/autorouting/SimpleRouteJson"
+import { pcbViasSharePhysicalHole } from "lib/utils/autorouting/compare-pcb-vias"
 import type { Port } from "../Port"
 import type { IGroup } from "./IGroup"
 import type { ISubcircuit } from "./Subcircuit/ISubcircuit"
@@ -15,7 +16,10 @@ import {
   getSavedAutoroutingPhaseTracesFromPaths,
   getValidatedCompleteSavedPaths,
 } from "./get-saved-autorouting-phase-traces"
-import { getSavedPhaseRouteContacts } from "./get-saved-route-contacts"
+import {
+  getSavedPhaseRouteContacts,
+  getSavedRoutePointLayers,
+} from "./get-saved-route-contacts"
 
 export type AutoroutingPhasePcbTracePaths = {
   pcbTracePaths?: z.output<typeof fanoutTracePath>[]
@@ -23,7 +27,56 @@ export type AutoroutingPhasePcbTracePaths = {
 }
 
 type PcbPortId = PcbPort["pcb_port_id"]
-type WireOrVia = Extract<SimplifiedPcbTrace["route"][number], { x: number }>
+type RoutePoint = SimplifiedPcbTrace["route"][number]
+type WireOrVia = Extract<RoutePoint, { x: number }>
+type RoutingSubcircuit = Pick<
+  ISubcircuit,
+  "selectOne" | "selectAll" | "root" | "subcircuit_id"
+>
+
+/** Encode a crossing when replay can reuse the existing plated hole. */
+function getSavedViaFromObstacle({
+  point,
+  subcircuit,
+  input,
+}: {
+  point: Extract<RoutePoint, { route_type: "through_obstacle" }>
+  subcircuit: RoutingSubcircuit
+  input: SimpleRouteJson
+}): WireOrVia | undefined {
+  const viaId = point.circuitJsonMetadata?.pcb_via_id
+  if (!viaId) return
+  const via = subcircuit.root?.db.pcb_via.get(viaId)
+  if (
+    !via ||
+    via.net_is_assignable ||
+    via.subcircuit_id !== subcircuit.subcircuit_id ||
+    point.start.x !== point.end.x ||
+    point.start.y !== point.end.y
+  )
+    return
+
+  const fromLayer = via.layers.find((layer) => layer === point.from_layer)
+  const toLayer = via.layers.find((layer) => layer === point.to_layer)
+  if (!fromLayer || !toLayer || fromLayer === toLayer) return
+  const replayVia = {
+    route_type: "via" as const,
+    ...point.start,
+    from_layer: fromLayer,
+    to_layer: toLayer,
+    via_diameter: via.outer_diameter,
+    via_hole_diameter: via.hole_diameter,
+  }
+  if (
+    pcbViasSharePhysicalHole(via, {
+      ...via,
+      ...point.start,
+      layers: getSavedRoutePointLayers(replayVia, input),
+    })
+  ) {
+    return replayVia
+  }
+}
 
 const touches = (
   point: WireOrVia,
@@ -55,7 +108,7 @@ export function getAutoroutingPhasePcbTracePaths({
   isFanout,
 }: {
   group: Pick<IGroup, "pcb_group_id" | "_computePcbGlobalTransformBeforeLayout">
-  subcircuit: Pick<ISubcircuit, "selectOne" | "selectAll">
+  subcircuit: RoutingSubcircuit
   input: SimpleRouteJson
   traces: SimplifiedPcbTrace[]
   isFanout: boolean
@@ -67,15 +120,18 @@ export function getAutoroutingPhasePcbTracePaths({
         .map((port) => [port.pcb_port_id!, port]),
     )
     const routes = traces.map((trace) => {
-      if (
-        trace.route.length < 2 ||
-        trace.route.some(
-          (point) => point.route_type !== "wire" && point.route_type !== "via",
-        )
-      ) {
+      if (trace.route.length < 2) {
         throw new Error("Only port-anchored wire/via routes can be saved")
       }
-      return trace.route as WireOrVia[]
+      return trace.route.map((point) => {
+        if (point.route_type === "wire" || point.route_type === "via")
+          return point
+        if (point.route_type === "through_obstacle") {
+          const via = getSavedViaFromObstacle({ point, subcircuit, input })
+          if (via) return via
+        }
+        throw new Error("Only port-anchored wire/via routes can be saved")
+      })
     })
     const toSavedPath = (
       route: WireOrVia[],

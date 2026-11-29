@@ -54,19 +54,17 @@ function addRouteExportNotes({
   }
 }
 
-test("save a GND route through two manually placed vias", async () => {
-  const { circuit } = getTestFixture()
-  const completed: AutoroutingEndEvent[] = []
-  circuit.on("autorouting:end", (event) =>
-    completed.push(structuredClone(event)),
-  )
+/** Route the same board from scratch or replay its exported path. */
+function PlacedViaBoard({
+  paths,
+}: { paths?: AutoroutingEndEvent["pcbTracePaths"] }) {
   const footprint = (
     <footprint>
       <smtpad portHints={["pin1"]} width={0.8} height={0.8} shape="rect" />
     </footprint>
   )
 
-  circuit.add(
+  return (
     <board width={8} height={6} layers={2} schematicDisabled isViaInPadAllowed>
       <chip name="U1" pcbX={-2} footprint={footprint} />
       <chip name="U2" pcbX={2} footprint={footprint} />
@@ -84,8 +82,24 @@ test("save a GND route through two manually placed vias", async () => {
         outerDiameter={0.6}
         connectsTo="net.GND"
       />
-    </board>,
+      {paths && (
+        <autoroutingphase
+          phaseIndex={0}
+          connection="U1.pin1"
+          pcbTracePaths={paths}
+        />
+      )}
+    </board>
   )
+}
+
+test("save and replay a GND route through two manually placed vias", async () => {
+  const { circuit } = getTestFixture()
+  const completed: AutoroutingEndEvent[] = []
+  circuit.on("autorouting:end", (event) =>
+    completed.push(structuredClone(event)),
+  )
+  circuit.add(<PlacedViaBoard />)
   await circuit.renderUntilSettled()
 
   expect(completed).toHaveLength(1)
@@ -101,9 +115,36 @@ test("save a GND route through two manually placed vias", async () => {
     "through_obstacle",
     "wire",
   ])
-  expect(completed[0]!.pcbTracePathsUnavailableReason).toBe(
-    "Only port-anchored wire/via routes can be saved",
-  )
+  expect(completed[0]!.pcbTracePathsUnavailableReason).toBeUndefined()
+  const paths = completed[0]!.pcbTracePaths
+  expect(paths).toHaveLength(1)
   addRouteExportNotes({ circuit, event: completed[0]! })
   await expect(circuit).toMatchPcbSnapshot(import.meta.path)
+
+  const { circuit: replay } = getTestFixture()
+  const routers: string[] = []
+  replay.on("autorouting:start", (event) => routers.push(event.autorouterName!))
+  replay.add(<PlacedViaBoard paths={paths} />)
+  await replay.renderUntilSettled()
+
+  expect(routers).toEqual(["precomputed"])
+  expect(replay.db.pcb_via.list()).toEqual(circuit.db.pcb_via.list())
+  expect(replay.db.pcb_trace.list()).toMatchObject([
+    {
+      route: expect.arrayContaining([
+        expect.objectContaining({
+          route_type: "wire",
+          layer: "bottom",
+          x: -2,
+          y: 0,
+        }),
+        expect.objectContaining({
+          route_type: "wire",
+          layer: "bottom",
+          x: 2,
+          y: 0,
+        }),
+      ]),
+    },
+  ])
 })
